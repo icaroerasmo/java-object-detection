@@ -40,6 +40,7 @@ public class RtspFrameExtractorService {
     private final MovementDetector movementDetector;
     private final MovementResultStore movementResultStore;
     private final ObjectDetectionProperties objectDetectionProperties;
+    private final StreamHeartbeatRegistry streamHeartbeatRegistry;
 
     // Poison pill to signal consumer thread to stop
     private static final FrameData POISON_PILL = new FrameData(null, 0, 0, 0);
@@ -180,10 +181,12 @@ public class RtspFrameExtractorService {
 
         grabber.setOption("rtsp_transport", transport);
 
-        // Connection and timeout options
+        // Connection and timeout options. rw_timeout is the generic read/write
+        // timeout and is propagated to the child URL contexts (rtsp, tcp, ...),
+        // so a blocked read fails instead of hanging the grab forever.
         grabber.setOption("timeout", "20000000");         // 20 seconds in microseconds
-        grabber.setOption("stimeout", "20000000");        // Socket timeout
-        grabber.setOption("recv_timeout", "20000000");    // Receive timeout
+        grabber.setOption("rw_timeout", "20000000");      // Read/write timeout (us), applied to child contexts
+        grabber.setOption("tcp_keepalive", "1");          // Detect dead TCP peers instead of blocking forever
 
         // Probing options - CRITICAL: Higher values for proper stream analysis
         // 4K stream needs more probing to detect codec parameters correctly
@@ -259,6 +262,9 @@ public class RtspFrameExtractorService {
         // and leaking CPU on an orphaned grab/movement loop.
         AtomicBoolean consumerAlive = new AtomicBoolean(true);
         final boolean movementEnabled = objectDetectionProperties.getDetection().getMovement().isEnabled();
+        // Handle of this producer run: registered when the producer starts and
+        // refreshed after every frame handed to the pipeline.
+        final StreamHeartbeatRegistry.Beat heartbeat = streamHeartbeatRegistry.newBeat();
 
         // PRODUCER THREAD: Grabs frames and converts to byte arrays
         Thread producer = new Thread(() -> {
@@ -271,6 +277,7 @@ public class RtspFrameExtractorService {
             try {
                 log.info("Frame producer started for: {} (processingFps={}, movementFps={}, queueCapacity={}, processingWidth={})",
                         rtspUrl, processingFps, movementFps, queueCapacity, processingWidth);
+                streamHeartbeatRegistry.open(cameraName, heartbeat);
 
                 while (!shouldStop.get() && !Thread.currentThread().isInterrupted() && consumerAlive.get()) {
                     Frame frame = null;
@@ -410,6 +417,7 @@ public class RtspFrameExtractorService {
                 log.error("Producer thread error for {}: {}", rtspUrl, e.getMessage(), e);
                 producerError.set(true);
             } finally {
+                streamHeartbeatRegistry.close(cameraName, heartbeat);
                 if (!consumerAlive.get()) {
                     log.warn("Frame producer stopped for {} because the consumer thread died", rtspUrl);
                 }
@@ -462,6 +470,7 @@ public class RtspFrameExtractorService {
 
                         // Pass to callback for processing
                         consumer.accept(mat);
+                        streamHeartbeatRegistry.beat(heartbeat);
 
                     } catch (Exception e) {
                         log.error("Error in consumer for {}: {}", rtspUrl, e.getMessage(), e);

@@ -6,6 +6,7 @@ import com.icaroerasmo.detectors.person.services.FaceRecognitionService;
 import com.icaroerasmo.detectors.person.services.FaceRecognizerHolderService;
 import com.icaroerasmo.detectors.person.services.FaceRecognitionRuntime;
 import com.icaroerasmo.detectors.person.services.PeopleTrackingService;
+import com.icaroerasmo.runners.StreamStallSupervisor;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.log4j.Log4j2;
 import org.springframework.scheduling.annotation.EnableScheduling;
@@ -29,6 +30,7 @@ public class ScheduledTasks {
     private final FaceRecognizerHolderService faceRecognizerHolderService;
     private final TrainingProperties trainingProperties;
     private final PeopleTrackingService peopleTrackingService;
+    private final StreamStallSupervisor streamStallSupervisor;
 
     /**
      * Cleanup old detection records and face tracks every 10 minutes
@@ -39,6 +41,20 @@ public class ScheduledTasks {
         log.debug("Running scheduled cleanup of detection history and people tracks");
         detectionHistoryService.cleanupOldRecords();
         peopleTrackingService.cleanupOldTracks();
+    }
+
+    /**
+     * Restart camera streams whose frame heartbeat stopped updating, e.g. when a
+     * native grab blocks on a dead RTSP connection and the worker stays alive
+     * but stops producing frames.
+     */
+    @Scheduled(fixedDelay = 30000) // 30 seconds
+    public void checkStalledStreams() {
+        try {
+            streamStallSupervisor.sweep(System.nanoTime());
+        } catch (Exception e) {
+            log.error("Error during stalled stream check", e);
+        }
     }
 
     /**
