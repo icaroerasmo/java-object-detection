@@ -24,7 +24,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
@@ -46,6 +46,14 @@ public class RtspRecognitionRunner {
     private final MovementAlertPolicy movementAlertPolicy;
     @Qualifier("petAlertPolicy")
     private final MovementAlertPolicy petAlertPolicy;
+
+    /**
+     * Worker pool plus one future per camera. Promoted from {@link #start} locals
+     * so the stalled-stream supervisor can cancel a stuck worker and resubmit a
+     * fresh one. Volatile because it is written during startup and read by the
+     * scheduler thread.
+     */
+    private volatile CameraStreamWorkers streamWorkers;
 
     /**
      * Startup orchestration only. The per-camera reconnect/hibernate/backoff
@@ -76,44 +84,61 @@ public class RtspRecognitionRunner {
             }
             log.info("Starting {} of {} configured camera(s)", activeCameras.size(), cameraProperties.size());
 
-            // Create thread pool with one thread per enabled camera
-            ExecutorService executorService = Executors.newFixedThreadPool(Math.max(1, activeCameras.size()));
-            List<Future<?>> futures = new ArrayList<>();
+            // Pool grows on demand: a worker stuck in a native grab never frees its
+            // thread, so a fixed-size pool could starve the supervisor's resubmission.
+            streamWorkers = new CameraStreamWorkers(Executors.newCachedThreadPool(), this::createWorker);
 
-            for (CameraProperties camera : cameraProperties) {
-                if (camera == null || camera.getUrl() == null || camera.getUrl().isBlank() || !camera.isEnabled()) {
+            for (CameraProperties camera : activeCameras) {
+                if (camera.getUrl() == null || camera.getUrl().isBlank()) {
                     continue;
                 }
 
-                // Submit camera processing task to executor
-                Future<?> future = executorService.submit(new RtspCameraStreamWorker(
-                    camera,
-                    rtspFrameExtractorService,
-                    telegramPublisherService,
-                    cameraPipeline,
-                    movementDetector,
-                    movementResultStore,
-                    movementAlertPolicy,
-                    petAlertPolicy
-                ));
-                futures.add(future);
+                streamWorkers.submit(camera);
             }
 
             // Wait for all camera streams to complete (they run indefinitely, so this won't return)
-            for (Future<?> future : futures) {
+            for (Future<?> future : streamWorkers.futures().values()) {
                 try {
                     future.get(); // This will block if the task is still running
+                } catch (CancellationException e) {
+                    log.info("Camera stream was resubmitted by the stalled-stream supervisor");
                 } catch (Exception e) {
                     log.error("Camera stream processing failed", e);
                 }
             }
 
-            executorService.shutdown();
+            // No shutdown(): the pool must stay open so stalled streams can be
+            // resubmitted for the whole lifetime of the application.
 
         } catch (Exception e) {
             log.error("Error in RtspRecognitionRunner", e);
             throw e;
         }
+    }
+
+    /**
+     * Cancels the current worker of a camera (interrupting a blocked join) and
+     * submits a fresh one. Called by {@link StreamStallSupervisor} when the
+     * camera's frame heartbeat stalls.
+     */
+    public void restartCamera(CameraProperties camera) {
+        if (streamWorkers == null) {
+            throw new IllegalStateException("Camera stream workers have not been started yet");
+        }
+        streamWorkers.submit(camera);
+    }
+
+    private Runnable createWorker(CameraProperties camera) {
+        return new RtspCameraStreamWorker(
+            camera,
+            rtspFrameExtractorService,
+            telegramPublisherService,
+            cameraPipeline,
+            movementDetector,
+            movementResultStore,
+            movementAlertPolicy,
+            petAlertPolicy
+        );
     }
 
     /**
