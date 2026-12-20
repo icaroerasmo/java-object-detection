@@ -180,10 +180,12 @@ public class RtspFrameExtractorService {
 
         grabber.setOption("rtsp_transport", transport);
 
-        // Connection and timeout options
+        // Connection and timeout options. rw_timeout is the generic read/write
+        // timeout and is propagated to the child URL contexts (rtsp, tcp, ...),
+        // so a blocked read fails instead of hanging the grab forever.
         grabber.setOption("timeout", "20000000");         // 20 seconds in microseconds
-        grabber.setOption("stimeout", "20000000");        // Socket timeout
-        grabber.setOption("recv_timeout", "20000000");    // Receive timeout
+        grabber.setOption("rw_timeout", "20000000");      // Read/write timeout (us), applied to child contexts
+        grabber.setOption("tcp_keepalive", "1");          // Detect dead TCP peers instead of blocking forever
 
         // Probing options - CRITICAL: Higher values for proper stream analysis
         // 4K stream needs more probing to detect codec parameters correctly
