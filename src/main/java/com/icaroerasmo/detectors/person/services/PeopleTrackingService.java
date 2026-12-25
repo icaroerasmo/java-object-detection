@@ -178,7 +178,7 @@ public class PeopleTrackingService {
                 List<byte[]> allFrameImages = track.getAllFrameImages();
 
                 // Build per-person identity map
-                Map<Rect, String> identityMap = buildIdentityMap(bestAllPeople, determinedIdentity, cameraTrackedPeople);
+                Map<Rect, String> identityMap = buildIdentityMap(bestAllPeople);
 
                 // Send notification with identity frame count and total tracked frames
                 sendNotificationNow(cameraName, determinedIdentity, bestScore, bestImageBytes, bestFaceHash, bestAllPeople, identityFrameCount, frameCount, allFrameImages, identityMap);
@@ -211,7 +211,7 @@ public class PeopleTrackingService {
      * Draws rectangles around ALL detected people in the image with their corresponding names before sending.
      * After sending the notification, creates and sends a GIF of all tracked frames.
      *
-     * @param identityMap Map from Rect to determined identity for per-person labels. If null, falls back to determinedIdentity for all.
+     * @param identityMap Map from Rect to per-person identity (crop-derived). If null, each person falls back to its own detection name or "Unknown".
      */
     private void sendNotificationNow(String cameraName, String determinedIdentity, double bestScore,
                                      byte[] bestImageBytes, byte[] bestFaceHash, List<PersonDetection> allPeople,
@@ -267,7 +267,7 @@ public class PeopleTrackingService {
                             }
                         }
                         if (displayName == null) {
-                            displayName = person.getPersonName() != null ? person.getPersonName() : determinedIdentity;
+                            displayName = person.getPersonName() != null ? person.getPersonName() : "Unknown";
                         }
 
                         matUtil.drawRectangleAndName(annotatedImg, displayName, person.getRect());
@@ -715,7 +715,7 @@ public class PeopleTrackingService {
         List<byte[]> allFrameImages = track.getAllFrameImages();
 
         // Build per-person identity map from allPeople detections
-        Map<Rect, String> identityMap = buildIdentityMap(bestAllPeople, determinedIdentity, cameraTrackedPeople);
+        Map<Rect, String> identityMap = buildIdentityMap(bestAllPeople);
 
         sendNotificationNow(cameraName, determinedIdentity, bestScore, bestImageBytes, bestFaceHash, bestAllPeople,
             identityFrameCount, frameCount, allFrameImages, identityMap);
@@ -820,53 +820,22 @@ public class PeopleTrackingService {
     }
 
     /**
-     * Build a per-person identity map from allPeople detections.
-     * Matches each detected person rect to the best matching tracked identity.
-     * Falls back to the detection name or determinedIdentity for unmatched people.
+     * Build a per-person identity map from crop-derived detections only.
+     * Each person rectangle keeps the identity obtained from its own crop in
+     * that frame (or "Unknown"); nearby tracks must never overwrite it, since
+     * doing so would mark everyone standing close together as the same person.
      */
-    private Map<Rect, String> buildIdentityMap(List<PersonDetection> allPeople, String determinedIdentity,
-                                               List<TrackedPerson> cameraTrackedPeople) {
+    private Map<Rect, String> buildIdentityMap(List<PersonDetection> allPeople) {
         if (allPeople == null || allPeople.isEmpty()) {
             return Map.of();
         }
 
         Map<Rect, String> identityMap = new java.util.LinkedHashMap<>();
-
         for (PersonDetection person : allPeople) {
             if (person == null || person.getRect() == null) continue;
-
-            String identity = null;
-
-            // Try to find the best matching tracked person for this rect
-            if (cameraTrackedPeople != null) {
-                for (TrackedPerson track : cameraTrackedPeople) {
-                    Rect trackRect = track.getLatestRect();
-                    if (trackRect == null) continue;
-
-                    double dist = calculateDistance(person.getRect(), trackRect);
-                    if (dist < MAX_POSITION_DISTANCE) {
-                        // Found a tracked person near this detection
-                        String trackIdentity = track.getConfirmedIdentity();
-                        if (trackIdentity == null) {
-                            IdentityResult idResult = determineIdentity(track, null);
-                            trackIdentity = idResult.getPersonName();
-                        }
-                        if (trackIdentity != null) {
-                            identity = trackIdentity;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // Fall back to the detection's own name
-            if (identity == null) {
-                identity = person.getPersonName() != null ? person.getPersonName() : determinedIdentity;
-            }
-
+            String identity = person.getPersonName() != null ? person.getPersonName() : "Unknown";
             identityMap.put(person.getRect(), identity);
         }
-
         return identityMap;
     }
 

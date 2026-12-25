@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -69,88 +70,183 @@ public class FaceRecognitionService {
     }
 
     /**
-     * Test face recognition on an image.
+     * Identify every detected person independently: crop each person rectangle
+     * from the original frame, run face detection and gallery matching on that
+     * crop alone, and translate the resulting face rectangle back to frame
+     * coordinates. This prevents a face from one person from labelling another
+     * person's box when two or more people appear in the same frame.
+     *
+     * <p>At most one identity is emitted per person rectangle, and a known
+     * identity is never assigned to two different people in the same frame: the
+     * lowest-distance match keeps the name, the other becomes {@link #UNKNOWN}.
      */
-    public FaceRecognition test(FaceRecognitionRuntime faceRecognitionRuntime, Mat testImage) {
-
-        if (testImage == null || testImage.empty()) {
-            log.warn("Cannot perform face recognition on null or empty image");
+    public FaceRecognition testPeople(FaceRecognitionRuntime faceRecognitionRuntime, Mat frame, List<Rect> detectedPeople) {
+        if (faceRecognitionRuntime == null || frame == null || frame.empty()
+                || detectedPeople == null || detectedPeople.isEmpty()) {
             return new FaceRecognition(List.of());
         }
 
-        final double frameArea = testImage.rows() * testImage.cols();
-        log.debug("Frame resolution: {}x{}, total area: {} pixels",
-            testImage.cols(), testImage.rows(), (long) frameArea);
-
-        List<FaceRecognition.DetectedFaces> detectedFaces = deepLearningFaceDetectionService.detect(testImage).stream()
-            .map(faceDetection -> detectFace(faceRecognitionRuntime, testImage, faceDetection, frameArea))
-            .filter(Objects::nonNull)
-            .toList();
-
-        return new FaceRecognition(detectedFaces);
-    }
-
-    private FaceRecognition.DetectedFaces detectFace(
-        FaceRecognitionRuntime faceRecognitionRuntime,
-        Mat testImage,
-        DeepLearningFaceDetectionService.FaceDetection faceDetection,
-        double frameArea
-    ) {
-        Mat faceBox = null;
-        Mat alignedFace = null;
-        Mat feature = null;
-
-        try {
-            faceBox = createFaceBoxMat(faceDetection);
-            alignedFace = new Mat();
-            feature = new Mat();
-
-            synchronized (faceRecognitionRuntime.getRecognizer()) {
-                faceRecognitionRuntime.getRecognizer().alignCrop(testImage, faceBox, alignedFace);
-                faceRecognitionRuntime.getRecognizer().feature(alignedFace, feature);
+        List<FaceRecognition.DetectedFaces> perPerson = new ArrayList<>();
+        for (Rect personRect : detectedPeople) {
+            Rect clamped = clampToFrame(personRect, frame.cols(), frame.rows());
+            if (clamped == null || clamped.width() < 8 || clamped.height() < 8) {
+                perPerson.add(null);
+                continue;
             }
 
-            if (alignedFace.empty() || feature.empty()) {
-                log.warn("Failed to align or extract features for face at x={}, y={}, width={}, height={}",
-                    faceDetection.rect().x(), faceDetection.rect().y(), faceDetection.rect().width(), faceDetection.rect().height());
-                return null;
-            }
-
-            MatchResult matchResult = matchAgainstGallery(faceRecognitionRuntime, feature);
-            double detectionDistance = matchResult.distance();
-            String detectedPerson = matchResult.personName();
-
-            double faceArea = faceDetection.rect().width() * faceDetection.rect().height();
-            double faceRatio = faceArea / frameArea;
-            double adaptiveThreshold = calculateAdaptiveThreshold(faceRatio);
-
-            if (detectionDistance > adaptiveThreshold) {
-                log.debug("Detected person is {} with normalized distance {} (adaptive threshold: {}, face ratio: {}%) - classified as {}",
-                    detectedPerson,
-                    String.format("%.4f", detectionDistance),
-                    String.format("%.4f", adaptiveThreshold),
-                    String.format("%.4f", faceRatio * 100),
-                    UNKNOWN);
-                detectedPerson = UNKNOWN;
-            } else {
-                log.debug("Detected person is {} with normalized distance {} (adaptive threshold: {}, face ratio: {}%)",
-                    detectedPerson,
-                    String.format("%.4f", detectionDistance),
-                    String.format("%.4f", adaptiveThreshold),
-                    String.format("%.4f", faceRatio * 100));
-            }
-
-            return new FaceRecognition.DetectedFaces(detectedPerson, detectionDistance, matUtil.cloneRect(faceDetection.rect()));
-        } catch (Exception e) {
-            log.error("Error processing face detection for rect: x={}, y={}, width={}, height={}",
-                faceDetection.rect().x(), faceDetection.rect().y(), faceDetection.rect().width(), faceDetection.rect().height(), e);
-            return null;
-        } finally {
-            matUtil.releaseResources(faceBox, alignedFace, feature);
-            if (faceDetection.rect() != null) {
-                faceDetection.rect().deallocate();
+            Mat personCrop = null;
+            try {
+                personCrop = new Mat(frame, clamped);
+                FaceRecognition.DetectedFaces best = bestFaceForCrop(faceRecognitionRuntime, personCrop);
+                if (best != null && best.getFaceRect() != null) {
+                    Rect frameFaceRect = new Rect(
+                        best.getFaceRect().x() + clamped.x(),
+                        best.getFaceRect().y() + clamped.y(),
+                        best.getFaceRect().width(),
+                        best.getFaceRect().height()
+                    );
+                    perPerson.add(new FaceRecognition.DetectedFaces(
+                        best.getPersonName(), best.getDistance(), frameFaceRect));
+                } else {
+                    perPerson.add(null);
+                }
+            } finally {
+                matUtil.releaseResources(personCrop);
+                clamped.deallocate();
             }
         }
+
+        applyUniqueIdentities(perPerson);
+        Map<Rect, FaceRecognition.DetectedFaces> byPersonRect = new java.util.IdentityHashMap<>();
+        for (int i = 0; i < perPerson.size(); i++) {
+            if (perPerson.get(i) != null) {
+                byPersonRect.put(detectedPeople.get(i), perPerson.get(i));
+            }
+        }
+        return new FaceRecognition(perPerson.stream().filter(Objects::nonNull).toList(), byPersonRect);
+    }
+
+    /**
+     * A single known identity cannot label two different people in the same
+     * frame: sort known matches by distance and demote duplicates to UNKNOWN.
+     * Mutates the list in place to preserve index alignment with person rects.
+     * Package-private for deterministic regression tests.
+     */
+    static void applyUniqueIdentities(List<FaceRecognition.DetectedFaces> perPerson) {
+        List<Integer> knownIndices = new ArrayList<>();
+        for (int i = 0; i < perPerson.size(); i++) {
+            FaceRecognition.DetectedFaces face = perPerson.get(i);
+            if (face != null && !UNKNOWN.equals(face.getPersonName())) {
+                knownIndices.add(i);
+            }
+        }
+        knownIndices.sort(Comparator.comparingDouble(i -> perPerson.get(i).getDistance()));
+
+        Set<String> assignedIdentities = new HashSet<>();
+        for (int i : knownIndices) {
+            FaceRecognition.DetectedFaces face = perPerson.get(i);
+            if (!assignedIdentities.add(face.getPersonName())) {
+                log.debug("Identity '{}' matched multiple people in the same frame; keeping the closest match only",
+                    face.getPersonName());
+                perPerson.set(i, new FaceRecognition.DetectedFaces(
+                    UNKNOWN, face.getDistance(), face.getFaceRect()));
+            }
+        }
+    }
+
+    /**
+     * Recognize all faces in a single image (used for both full-frame calls and
+     * per-person crops). Coordinates are relative to the supplied image.
+     */
+    public FaceRecognition test(FaceRecognitionRuntime faceRecognitionRuntime, Mat testImage) {
+        return new FaceRecognition(recognizeFaces(faceRecognitionRuntime, testImage));
+    }
+
+    /** Recognize faces inside a single image; package-private for crop-level tests. */
+    List<FaceRecognition.DetectedFaces> recognizeFaces(FaceRecognitionRuntime runtime, Mat image) {
+        if (runtime == null || image == null || image.empty()) {
+            log.warn("Cannot perform face recognition on null or empty image");
+            return List.of();
+        }
+
+        final double frameArea = image.rows() * image.cols();
+        log.debug("Frame resolution: {}x{}, total area: {} pixels",
+            image.cols(), image.rows(), (long) frameArea);
+
+        List<DeepLearningFaceDetectionService.FaceDetection> faceDetections =
+            deepLearningFaceDetectionService.detect(image);
+        if (faceDetections.isEmpty()) {
+            return List.of();
+        }
+
+        List<FaceFeature> faceFeatures = new ArrayList<>();
+        try {
+            for (DeepLearningFaceDetectionService.FaceDetection faceDetection : faceDetections) {
+                FaceFeature feat = extractFaceFeature(runtime, image, faceDetection, frameArea);
+                if (feat != null) {
+                    faceFeatures.add(feat);
+                }
+            }
+
+            List<FaceRecognition.DetectedFaces> results = new ArrayList<>();
+            for (FaceFeature ff : faceFeatures) {
+                MatchResult matchResult = matchAgainstGallery(runtime, ff.feature);
+                double detectionDistance = matchResult.distance();
+                String detectedPerson = matchResult.personName();
+                double adaptiveThreshold = calculateAdaptiveThreshold(ff.faceRatio);
+
+                if (detectionDistance > adaptiveThreshold) {
+                    log.debug("Detected person is {} with normalized distance {} (adaptive threshold: {}, face ratio: {}%) - classified as {}",
+                        detectedPerson, String.format("%.4f", detectionDistance),
+                        String.format("%.4f", adaptiveThreshold),
+                        String.format("%.4f", ff.faceRatio * 100), UNKNOWN);
+                    detectedPerson = UNKNOWN;
+                }
+
+                results.add(new FaceRecognition.DetectedFaces(
+                    detectedPerson, detectionDistance, matUtil.cloneRect(ff.rect)));
+            }
+            return results;
+        } finally {
+            for (FaceFeature ff : faceFeatures) {
+                matUtil.releaseResources(ff.feature);
+            }
+        }
+    }
+
+    /**
+     * Pick the best face inside a single person crop: prefer a known match with
+     * the smallest distance, otherwise return the best UNKNOWN face so the
+     * tracking stage can still track this person as unknown.
+     */
+    private FaceRecognition.DetectedFaces bestFaceForCrop(FaceRecognitionRuntime runtime, Mat personCrop) {
+        List<FaceRecognition.DetectedFaces> faces = recognizeFaces(runtime, personCrop);
+        FaceRecognition.DetectedFaces bestKnown = null;
+        FaceRecognition.DetectedFaces bestUnknown = null;
+        for (FaceRecognition.DetectedFaces face : faces) {
+            if (!UNKNOWN.equals(face.getPersonName())) {
+                if (bestKnown == null || face.getDistance() < bestKnown.getDistance()) {
+                    bestKnown = face;
+                }
+            } else if (bestUnknown == null || face.getDistance() < bestUnknown.getDistance()) {
+                bestUnknown = face;
+            }
+        }
+        return bestKnown != null ? bestKnown : bestUnknown;
+    }
+
+    static Rect clampToFrame(Rect rect, int frameWidth, int frameHeight) {
+        if (rect == null) {
+            return null;
+        }
+        int x = Math.max(0, rect.x());
+        int y = Math.max(0, rect.y());
+        int right = Math.min(frameWidth, rect.x() + rect.width());
+        int bottom = Math.min(frameHeight, rect.y() + rect.height());
+        if (right <= x || bottom <= y) {
+            return null;
+        }
+        return new Rect(x, y, right - x, bottom - y);
     }
 
     @Transactional
@@ -636,6 +732,56 @@ public class FaceRecognitionService {
     }
 
     private record MatchResult(String personName, double distance) {
+    }
+
+    private static class FaceFeature {
+        private final Mat feature;
+        private final org.bytedeco.opencv.opencv_core.Rect rect;
+        private final double faceRatio;
+
+        FaceFeature(Mat feature, org.bytedeco.opencv.opencv_core.Rect rect, double faceRatio) {
+            this.feature = feature;
+            this.rect = rect;
+            this.faceRatio = faceRatio;
+        }
+    }
+
+    private FaceFeature extractFaceFeature(
+        FaceRecognitionRuntime faceRecognitionRuntime,
+        Mat testImage,
+        DeepLearningFaceDetectionService.FaceDetection faceDetection,
+        double frameArea
+    ) {
+        Mat faceBox = null;
+        Mat alignedFace = null;
+        Mat feature = null;
+
+        try {
+            faceBox = createFaceBoxMat(faceDetection);
+            alignedFace = new Mat();
+            feature = new Mat();
+
+            synchronized (faceRecognitionRuntime.getRecognizer()) {
+                faceRecognitionRuntime.getRecognizer().alignCrop(testImage, faceBox, alignedFace);
+                faceRecognitionRuntime.getRecognizer().feature(alignedFace, feature);
+            }
+
+            if (alignedFace.empty() || feature.empty()) {
+                return null;
+            }
+
+            double faceArea = faceDetection.rect().width() * faceDetection.rect().height();
+            double faceRatio = faceArea / frameArea;
+            return new FaceFeature(feature.clone(), matUtil.cloneRect(faceDetection.rect()), faceRatio);
+        } catch (Exception e) {
+            log.error("Error extracting face feature", e);
+            return null;
+        } finally {
+            matUtil.releaseResources(faceBox, alignedFace, feature);
+            if (faceDetection.rect() != null) {
+                faceDetection.rect().deallocate();
+            }
+        }
     }
 
     private record StoredGallery(Map<String, List<float[]>> embeddings) {

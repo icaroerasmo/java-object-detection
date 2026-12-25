@@ -91,7 +91,7 @@ public class PeopleTrackingStage implements FrameStage {
             // Face rectangles vary sharply as people turn or approach the camera.
             List<PeopleTrackingService.PersonDetection> allPeopleDetections = detectedPeople.stream()
                     .map(personRect -> new PeopleTrackingService.PersonDetection(
-                            findIdentityForPerson(personRect, faces),
+                            findIdentityForPerson(personRect, ctx.getFaceRecognition()),
                             personRect
                     ))
                     .collect(Collectors.toList());
