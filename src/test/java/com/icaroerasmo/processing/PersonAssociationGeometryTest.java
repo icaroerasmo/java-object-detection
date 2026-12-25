@@ -93,6 +93,19 @@ class PersonAssociationGeometryTest {
     }
 
     @Test
+    void findIdentityForPersonUsesOnlyItsOwnCropEvenWithOverlappingRects() {
+        Rect firstPerson = rect(0, 0, 200, 200);
+        Rect secondPerson = rect(20, 20, 180, 180);
+        Rect sharedFaceRect = rect(80, 80, 40, 40);
+        FaceRecognition recognition = new FaceRecognition(
+            List.of(face("Rafaela", 0.1, sharedFaceRect)),
+            java.util.Map.of(firstPerson, face("Icaro", 0.3, sharedFaceRect))
+        );
+        assertEquals("Icaro", findIdentityForPerson(firstPerson, recognition));
+        assertEquals("Unknown", findIdentityForPerson(secondPerson, recognition));
+    }
+
+    @Test
     void findIdentityForPersonNullFaceRectIsIgnored() {
         Rect person = rect(0, 0, 200, 200);
         Rect insideFace = rect(50, 50, 20, 20);

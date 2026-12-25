@@ -14,7 +14,27 @@ public final class PersonAssociationGeometry {
     private PersonAssociationGeometry() {
     }
 
+    /**
+     * When recognition ran per person crop, only that crop's own result can
+     * name a person: a person with no face in its crop is "Unknown" and never
+     * borrows an identity from a neighbouring crop. Full-frame results (no crop
+     * map) still use geometric association.
+     */
+    public static String findIdentityForPerson(Rect personRect, FaceRecognition recognition) {
+        if (recognition == null) {
+            return "Unknown";
+        }
+        if (recognition.getByPersonRect() != null) {
+            FaceRecognition.DetectedFaces cropFace = recognition.getByPersonRect().get(personRect);
+            return cropFace == null ? "Unknown" : cropFace.getPersonName();
+        }
+        return findIdentityForPerson(personRect, recognition.getFaces());
+    }
+
     public static String findIdentityForPerson(Rect personRect, List<FaceRecognition.DetectedFaces> faces) {
+        if (faces == null || faces.isEmpty()) {
+            return "Unknown";
+        }
         FaceRecognition.DetectedFaces bestFace = null;
         double bestDistance = Double.MAX_VALUE;
 
